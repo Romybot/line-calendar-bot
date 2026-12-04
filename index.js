@@ -114,7 +114,6 @@ app.get('/api/remind', async (req, res) => {
     if (type === 'evening') { await pushEveningBriefing(); return res.status(200).send('已推送晚安簡報'); }
     if (type === 'stock')   {
       await pushStock();
-      await safe(pushPicks);                // 接著推前一個交易日的選股結果（有資料才送）
       return res.status(200).send('已推送股市快報');
     }
     if (type === 'picks')   { await pushPicks();           return res.status(200).send('已推送選股'); }
@@ -310,16 +309,18 @@ async function buildPicksText() {
   const today = getTaipeiTodayString();
   if (daysBetween(p.date, today) > 5) return null;            // 太舊的不推
   const md = p.date.slice(5).replace('-', '/');
-  const multi = (p.multi || []).map((x, i) =>
-    `${i + 1}. ${x.code} ${x.name || ''} ${fmtPct(x.chg)}${x.buckets && x.buckets.length ? '｜' + x.buckets.join('·') : ''}`).join('\n');
-  const empty = (p.empty || []).map((x, i) =>
-    `${i + 1}. ${x.code} ${x.name || ''} ${fmtPct(x.chg)}`).join('\n');
+  const line = (x, i) => `${i + 1}. ${x.code} ${x.name || ''} ${fmtPct(x.chg)}` +
+    `${x.buckets && x.buckets.length ? '｜' + x.buckets.join('·') : ''}${x.group ? '（' + x.group + '）' : ''}`;
+  const multi = (p.multi || []).map(line).join('\n');
+  const empty = (p.empty || []).map(line).join('\n');
   const rel = Object.entries(p.release || {})
     .filter(([d]) => d >= today).slice(0, 5)
     .map(([d, items]) => `${d.slice(5).replace('-', '/')}：${items.map(x => x.code + x.name).join('、')}`).join('\n');
-  return `📈 選股觀察（${md} 收盤）\n\n` +
-    `【多觀察】\n${multi || '（沒有符合條件的）'}\n\n` +
-    `【空觀察】\n${empty || '（沒有符合條件的）'}` +
+  const mk = p.market && p.market.text ? `📊 ${p.market.text}\n` : '';
+  const gp = (p.groups || []).length ? `🔥 中期強勢族群：${p.groups.slice(0, 5).join('、')}\n` : '';
+  return `📈 選股觀察（${md} 收盤）\n${mk}${gp}\n` +
+    `【多觀察】漲停先移除等黑；破昨低或三日低就刪\n${multi || '（沒有符合條件的）'}\n\n` +
+    `【空觀察】隔天要開高轉弱、族群排名倒數才空\n${empty || '（沒有符合條件的）'}` +
     (rel ? `\n\n【近期出關】\n${rel}` : '') +
     `\n\n※ 依收盤資料計算，僅供參考，不是投資建議。`;
 }
