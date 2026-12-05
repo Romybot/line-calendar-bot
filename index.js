@@ -136,9 +136,13 @@ async function safe(fn) {
   try { return await fn(); } catch (e) { console.error('區塊失敗：', fn.name, e.message); return null; }
 }
 // Promise.allSettled 的小幫手：平行跑，失敗的回 null，不拖垮整則
-async function settleAll(promises) {
+async function settleAll(promises, labels = []) {
   const rs = await Promise.allSettled(promises);
-  return rs.map(r => (r.status === 'fulfilled' ? r.value : null));
+  return rs.map((r, i) => {
+    if (r.status === 'fulfilled') return r.value;
+    console.error(`區塊失敗（${labels[i] || i}）：`, r.reason && r.reason.message ? r.reason.message : r.reason);
+    return null;
+  });
 }
 
 const SEP = '\n\n——————————\n\n';
@@ -146,7 +150,7 @@ const SEP = '\n\n——————————\n\n';
 // ===== 早安簡報（07:00）=====
 async function pushMorningBriefing() {
   // C1：新聞、空品平行抓（其中一個慢/壞不會卡住另一個）
-  const [news, aqi] = await settleAll([buildNewsText(), buildAqiText()]);
+  const [news, aqi] = await settleAll([buildNewsText(), buildAqiText()], ['科技晨報', '空品']);
   const rem = buildReminderText();
   const parts = [];
   if (news) parts.push(news);
@@ -159,7 +163,7 @@ async function pushMorningBriefing() {
 // ===== 晚安簡報（17:00）=====
 async function pushEveningBriefing() {
   // C1：空品、明天天氣平行抓
-  const [aqi, wx] = await settleAll([buildAqiText(), buildWeatherText()]);
+  const [aqi, wx] = await settleAll([buildAqiText(), buildWeatherText()], ['空品', '明日天氣']);
   const parts = [];
   if (aqi) parts.push(aqi);
   if (wx)  parts.push(wx);
@@ -240,11 +244,45 @@ async function buildWeatherText() {
   const location = '龜山（桃園）';
   const tomorrowStr = getTaipeiTomorrowString();
   const prompt = `明天的日期是 ${tomorrowStr}（台灣時區）。請查詢「${location}」明天的天氣預報，用繁體中文簡潔地回覆，內容包含：\n1. 所在地點\n2. 明天的天氣狀況與溫度範圍\n3. 是否會下雨、降雨機率\n4. 需要注意的事項（例如要不要帶傘、防曬、保暖、適合的衣著例如薄長袖等實用建議）\n\n補充：這一帶在林口台地附近，早晚容易起霧、濕氣重。如果明天濕度偏高或有霧，請提醒帶一件防風外套、在家可以開除濕機。\n\n請用口語、像在跟朋友說話的語氣，不要太長，整段控制在 120 字以內。開頭請用「☀️ 明日天氣預告」。`;
-  const geminiData = await callGemini({
-    contents: [{ parts: [{ text: prompt }] }],
-    tools: [{ google_search: {} }]
-  });
-  return extractText(geminiData);
+  try {
+    const geminiData = await callGemini({
+      contents: [{ parts: [{ text: prompt }] }],
+      tools: [{ google_search: {} }]
+    });
+    return extractText(geminiData);
+  } catch (e) {
+    console.error('明日天氣 Gemini 失敗，改用 Open-Meteo 備援：', e.message);
+    return await buildWeatherFallback();
+  }
+}
+
+// Gemini 額度用完或出錯時的備援：Open-Meteo（免費、免金鑰），照規則產生天氣＋穿搭
+const WMO = { 0: '晴朗', 1: '大致晴朗', 2: '晴時多雲', 3: '陰天', 45: '有霧', 48: '有霧', 51: '毛毛雨', 53: '毛毛雨', 55: '毛毛雨',
+  61: '小雨', 63: '下雨', 65: '大雨', 80: '短暫陣雨', 81: '陣雨', 82: '大陣雨', 95: '雷雨', 96: '雷雨', 99: '雷雨' };
+async function buildWeatherFallback() {
+  const fetch = (...a) => import('node-fetch').then(({ default: f }) => f(...a));
+  const url = 'https://api.open-meteo.com/v1/forecast?latitude=25.02&longitude=121.38' +
+    '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max' +
+    '&hourly=relative_humidity_2m,visibility&timezone=Asia%2FTaipei&forecast_days=2';
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('Open-Meteo 錯誤 ' + res.status);
+  const j = await res.json();
+  const d = j.daily, i = 1;                                   // 第 2 筆＝明天
+  const tmax = Math.round(d.temperature_2m_max[i]), tmin = Math.round(d.temperature_2m_min[i]);
+  const rain = d.precipitation_probability_max[i] ?? 0;
+  const sky = WMO[d.weather_code[i]] || '多雲';
+  const tomorrow = d.time[i];
+  const morning = j.hourly.time.map((t, k) => [t, k]).filter(([t]) => t.startsWith(tomorrow) && +t.slice(11, 13) >= 5 && +t.slice(11, 13) <= 9).map(([, k]) => k);
+  const hum = Math.max(...morning.map(k => j.hourly.relative_humidity_2m[k] ?? 0));
+  const vis = Math.min(...morning.map(k => j.hourly.visibility[k] ?? 99999));
+  let wear = tmax >= 30 ? '短袖就可以' : tmax >= 25 ? '短袖或薄長袖' : tmax >= 20 ? '薄長袖剛好' : tmax >= 15 ? '長袖加件薄外套' : '要穿外套保暖';
+  const tips = [];
+  if (rain >= 40) tips.push('記得帶傘');
+  const fog = hum >= 90 || vis < 1000;
+  if (tmax - tmin >= 8) tips.push(fog ? '早晚溫差大' : '早晚溫差大，帶件外套');
+  if (fog) tips.push('林口一帶早上可能起霧、濕氣重，帶件防風外套，家裡可以開除濕機');
+  return `☀️ 明日天氣預告\n龜山明天${sky}，大約 ${tmin}～${tmax} 度，降雨機率 ${rain}%。${wear}` +
+    (tips.length ? `，${tips.join('，')}。` : '。') + '\n（今天 AI 額度用完，改用備援氣象資料）';
 }
 
 // ===== 股市快報（台股證交所官方 + 美股 Yahoo 雙主機備援，0 AI）=====
