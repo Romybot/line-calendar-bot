@@ -829,7 +829,7 @@ function parseWhen(text) {
 // ===== Gemini 呼叫（撞額度自動換模型）=====
 // 2026-12：2.0 已下架、2.5 新專案不能用。免費版實際可用：Gemini 3.5 Flash Lite（約 500 次/天）、Gemini Helium（約 20 次/天）。
 // 模型名稱 Google 常改，所以啟動時先問 Google「我能用哪些模型」，自動挑；問不到才用下面的預設清單。
-const LITE_DEFAULT  = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-2.5-flash-lite'];
+const LITE_DEFAULT  = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
 const SMART_DEFAULT = ['gemini-helium', 'gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
 let _modelCache = null;
 async function getModelLists() {
@@ -845,7 +845,7 @@ async function getModelLists() {
       .filter(m => /gemini/.test(m.id) && !/(image|tts|audio|live|embedding|preview-tts|robotics|computer-use)/.test(m.id));
     const ver = id => parseFloat((id.match(/gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]);
     const byNew = (a, b) => ver(b.id) - ver(a.id);
-    lite  = ok.filter(m => /flash-lite/.test(m.id) && !/^gemini-(1|2\.0)/.test(m.id)).sort(byNew).map(m => m.id);
+    lite  = ok.filter(m => /flash-lite/.test(m.id) && !/preview/.test(m.id) && !/^gemini-(1|2)\b/.test(m.id) && !/^gemini-(1|2)\./.test(m.id)).sort(byNew).map(m => m.id);
     smart = ok.filter(m => /helium/.test(m.id + m.dn)).map(m => m.id)
       .concat(ok.filter(m => /flash/.test(m.id) && !/lite/.test(m.id) && !/^gemini-(1|2)/.test(m.id)).sort(byNew).map(m => m.id));
     console.log('Gemini 可用模型 lite:', lite.join(','), '| smart:', smart.join(','));
@@ -863,18 +863,26 @@ async function callGemini(body, { tier = 'lite', models, retries = 1 } = {}) {
   const fetch = (...a) => import('node-fetch').then(({ default: f }) => f(...a));
   if (!models) models = (await getModelLists())[tier];
   let lastErr;
-  for (const model of models) {
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-      let res;
-      try {
-        res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-      } catch (e) { lastErr = e; break; }
-      if (res.ok) { console.log('Gemini 使用模型：', model); return res.json(); }
-      const errorText = await res.text();
-      if (res.status === 429) { lastErr = new Error(`${model} 今日額度用盡`); break; }
-      if (res.status === 503 && attempt < retries) { await new Promise(r => setTimeout(r, 1500 * (attempt + 1))); continue; }
-      lastErr = new Error(`Gemini ${model} 錯誤 ${res.status}: ${errorText}`); break;
+  // 先帶原本設定（含上網搜尋）試一輪；如果模型本身能用、只是「上網搜尋」被擋，就拿掉搜尋再試一輪
+  const variants = body.tools ? [body, Object.fromEntries(Object.entries(body).filter(([k]) => k !== 'tools'))] : [body];
+  const dead = new Set();   // 404 = 模型不存在，第二輪不用再試
+  for (const b of variants) {
+    for (const model of models) {
+      if (dead.has(model)) continue;
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+        let res;
+        try {
+          res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+        } catch (e) { lastErr = e; break; }
+        if (res.ok) { console.log('Gemini 使用模型：', model, b.tools ? '(含搜尋)' : '(無搜尋)'); return res.json(); }
+        const errorText = await res.text();
+        if (res.status === 503 && attempt < retries) { await new Promise(r => setTimeout(r, 1500 * (attempt + 1))); continue; }
+        if (res.status === 404) dead.add(model);
+        lastErr = new Error(`Gemini ${model} 錯誤 ${res.status}: ${errorText}`);
+        console.warn(`Gemini ${model}${b.tools ? '(含搜尋)' : ''} 失敗 ${res.status}:`, errorText.slice(0, 300));
+        break;
+      }
     }
   }
   throw lastErr || new Error('Gemini 呼叫失敗');
