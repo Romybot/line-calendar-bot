@@ -202,7 +202,7 @@ async function buildNewsText() {
   const prompt = `以下是今天從幾個科技媒體抓到的新聞標題與摘要：\n\n${newsListText}\n\n請從中挑選 3 個今天最重要、最值得知道的科技大事，每條用約 30 個字總結精華，用繁體中文。請嚴格遵循以下格式回覆，不要有其他文字、不要markdown：\n\n📰 科技晨報：\n\n1. （第一條摘要）\n2. （第二條摘要）\n3. （第三條摘要）`;
   const geminiData = await callGemini(
     { contents: [{ parts: [{ text: prompt }] }] },
-    { models: ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash'] }
+    { tier: 'lite' }
   );
   return extractText(geminiData);
 }
@@ -248,7 +248,7 @@ async function buildWeatherText() {
     const geminiData = await callGemini({
       contents: [{ parts: [{ text: prompt }] }],
       tools: [{ google_search: {} }]
-    });
+    }, { tier: 'smart' });
     return extractText(geminiData);
   } catch (e) {
     console.error('明日天氣 Gemini 失敗，改用 Open-Meteo 備援：', e.message);
@@ -765,7 +765,7 @@ async function buildSymptomMonthlyReport() {
   try {
     summary = extractText(await callGemini(
       { contents: [{ parts: [{ text: prompt }] }] },
-      { models: ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash'] }
+      { tier: 'lite' }
     ));
   } catch (e) {
     summary = '（這次沒辦法產生文字小結，先附上上面的統計數字給你參考。）';
@@ -827,10 +827,41 @@ function parseWhen(text) {
 }
 
 // ===== Gemini 呼叫（撞額度自動換模型）=====
-const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
-async function callGemini(body, { models = GEMINI_MODELS, retries = 1 } = {}) {
+// 2026-12：2.0 已下架、2.5 新專案不能用。免費版實際可用：Gemini 3.5 Flash Lite（約 500 次/天）、Gemini Helium（約 20 次/天）。
+// 模型名稱 Google 常改，所以啟動時先問 Google「我能用哪些模型」，自動挑；問不到才用下面的預設清單。
+const LITE_DEFAULT  = ['gemini-3.5-flash-lite', 'gemini-flash-lite-latest', 'gemini-2.5-flash-lite'];
+const SMART_DEFAULT = ['gemini-helium', 'gemini-flash-latest', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest'];
+let _modelCache = null;
+async function getModelLists() {
+  if (_modelCache) return _modelCache;
   const key = (process.env.GEMINI_API_KEY || '').trim();
   const fetch = (...a) => import('node-fetch').then(({ default: f }) => f(...a));
+  let lite = [], smart = [];
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=${key}`);
+    const j = await res.json();
+    const ok = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => ({ id: m.name.replace(/^models\//, ''), dn: (m.displayName || '').toLowerCase() }))
+      .filter(m => /gemini/.test(m.id) && !/(image|tts|audio|live|embedding|preview-tts|robotics|computer-use)/.test(m.id));
+    const ver = id => parseFloat((id.match(/gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+    const byNew = (a, b) => ver(b.id) - ver(a.id);
+    lite  = ok.filter(m => /flash-lite/.test(m.id) && !/^gemini-(1|2\.0)/.test(m.id)).sort(byNew).map(m => m.id);
+    smart = ok.filter(m => /helium/.test(m.id + m.dn)).map(m => m.id)
+      .concat(ok.filter(m => /flash/.test(m.id) && !/lite/.test(m.id) && !/^gemini-(1|2)/.test(m.id)).sort(byNew).map(m => m.id));
+    console.log('Gemini 可用模型 lite:', lite.join(','), '| smart:', smart.join(','));
+  } catch (e) { console.error('查詢模型清單失敗，用預設清單：', e.message); }
+  const uniq = a => [...new Set(a)];
+  _modelCache = {
+    lite:  uniq([...lite.slice(0, 2), ...LITE_DEFAULT]),
+    smart: uniq([...smart.slice(0, 2), ...SMART_DEFAULT, ...lite.slice(0, 1)]),
+  };
+  return _modelCache;
+}
+// tier：'lite'＝聊天/記行程/晨報（額度大）；'smart'＝晚上天氣（額度小但比較聰明）
+async function callGemini(body, { tier = 'lite', models, retries = 1 } = {}) {
+  const key = (process.env.GEMINI_API_KEY || '').trim();
+  const fetch = (...a) => import('node-fetch').then(({ default: f }) => f(...a));
+  if (!models) models = (await getModelLists())[tier];
   let lastErr;
   for (const model of models) {
     for (let attempt = 0; attempt <= retries; attempt++) {
@@ -872,7 +903,7 @@ async function parseRescheduleByGemini(userMessage, pending) {
   try {
     const g = JSON.parse(extractText(await callGemini(
       { contents: [{ parts: [{ text: prompt }] }] },
-      { models: ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash'] }
+      { tier: 'lite' }
     )).replace(/```json|```/g, '').trim());
     if (g.cancel) return { cancel: true };
     if (g.newStartTime && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(g.newStartTime)) {
